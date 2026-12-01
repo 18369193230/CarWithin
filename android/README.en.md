@@ -23,7 +23,8 @@ Settings offers 20, 25, and 30 FPS for local CarLife and the Ninebot 5-inch prof
 |---|---|
 | OPPO PHB110, Android 16 | Local CarLife display and touch input verified |
 | Ninebot KZ110 5-inch | CarLife display verified through the OPPO phone |
-| Ninebot 7-inch and 4.3-inch | Experimental profiles, hardware verification pending |
+| Ninebot 4.3-inch | BLE pairing, automatic navigation startup, and CarLife projection verified on Redmi K30 5G (Android 13). See the [pairing guide and test notes](README.md#九号车辆配对与自动导航) (Chinese). |
+| Ninebot 7-inch | Experimental profile, hardware verification pending |
 | Tailing 4.3-inch and ZEEHO 6.2-inch | Protocol presets included, CarWithin hardware verification pending |
 
 ## Build from source

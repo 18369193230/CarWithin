@@ -51,11 +51,17 @@ class ProjectionService : Service() {
     private val preview = VideoPreview()
     private var previewSurface: Surface? = null
     private lateinit var p2p: P2pController
+    internal lateinit var vehicleBle: NinebotVehicleBle
+        private set
     private var route: P2pController.Route? = null
     private var source: CarLifeSession? = null
     private var output: InstrumentOutput? = null
     private var foreground = false
     private var autoOutput = false
+    private var needsVehicleNavigation = false
+    private var vehicleNavigationReady = false
+    private var canReconnectVehicleWifi = false
+    private var pendingVehicleTarget: Target? = null
     private val settings by lazy { getSharedPreferences("projection", MODE_PRIVATE) }
 
     override fun onCreate() {
@@ -66,6 +72,7 @@ class ProjectionService : Service() {
             it.copy(fps = settings.getInt("fps", 20).takeIf { fps -> fps in listOf(20, 25, 30) } ?: 20,
                 model = savedModel ?: it.model)
         }
+        vehicleBle = NinebotVehicleBle(this, ::record, ::vehicleNavigationChanged)
         p2p = P2pController(this, object : P2pController.Listener {
             override fun log(message: String) = record(message)
             override fun peers(peers: List<WifiP2pDevice>) = mutableState.update { it.copy(peers = peers) }
@@ -82,6 +89,10 @@ class ProjectionService : Service() {
                     val key = state.value.model.name
                     settings.edit().putString("target_name_" + key, next.target().name())
                         .putString("target_mac_" + key, next.target().mac()).apply()
+                    if (needsVehicleNavigation && vehicleNavigationReady && pendingVehicleTarget == next.target()) {
+                        bindVehicleTarget(next.target())
+                    }
+                    pendingVehicleTarget = null
                     if (autoOutput) startOutput(false)
                 }
             }
@@ -106,7 +117,7 @@ class ProjectionService : Service() {
     internal fun scan() = p2p.scan()
 
     internal fun selectModel(model: InstrumentModel) {
-        if (state.value.connecting || route != null) return
+        if (state.value.connecting || route != null || needsVehicleNavigation) return
         mutableState.update { it.copy(model = model) }
         settings.edit().putString("model", model.name).apply()
     }
@@ -114,16 +125,52 @@ class ProjectionService : Service() {
     internal fun connect(device: WifiP2pDevice) {
         if (!state.value.model.matches(device.deviceName)) return
         runCatching { Target(device.deviceName.orEmpty(), device.deviceAddress.orEmpty()) }
-            .onSuccess { p2p.connect(it, false) }
+            .onSuccess {
+                if (needsVehicleNavigation && vehicleNavigationReady) pendingVehicleTarget = it
+                p2p.connect(it, false)
+            }
             .onFailure { record("设备缺少完整名称或地址") }
     }
 
     internal fun disconnect() = p2p.disconnect()
 
+    private fun vehicleTargetKey(): String? = vehicleBle.state.value.saved?.let {
+        "vehicle_route_${it.address}_${state.value.model.name}"
+    }
+
+    private fun pairedVehicleTarget(): Target? {
+        val key = vehicleTargetKey() ?: return null
+        val name = settings.getString(key + "_name", null) ?: return null
+        val mac = settings.getString(key + "_mac", null) ?: return null
+        return runCatching { Target(name, mac) }.getOrNull()
+    }
+
+    internal fun bindConnectedVehicleTarget() {
+        val active = route?.target() ?: return
+        if (!state.value.model.supportsVehicleBle || source != null) return
+        bindVehicleTarget(active)
+        record("已为当前车辆保存仪表 ${active.name()}")
+    }
+
+    private fun bindVehicleTarget(target: Target) {
+        val key = vehicleTargetKey() ?: return
+        settings.edit().putString(key + "_name", target.name()).putString(key + "_mac", target.mac()).apply()
+    }
+
     internal fun selectFps(fps: Int) {
         if (source != null || output != null || fps !in listOf(20, 25, 30)) return
         mutableState.update { it.copy(fps = fps) }
         settings.edit().putInt("fps", fps).apply()
+    }
+
+    internal fun displayArea(model: InstrumentModel) =
+        OutputDisplayArea.decode(settings.getString("output_area_${model.name}", null))
+            .bounded(model.profile.width(), model.profile.height())
+
+    internal fun saveDisplayArea(model: InstrumentModel, area: OutputDisplayArea) {
+        if (output != null || state.value.model != model) return
+        val bounded = area.bounded(model.profile.width(), model.profile.height())
+        settings.edit().putString("output_area_${model.name}", bounded.encode()).apply()
     }
 
     internal fun startCarLife(withInstrument: Boolean = false, canReconnect: Boolean = false) {
@@ -133,10 +180,17 @@ class ProjectionService : Service() {
         val session = CarLifeSession(state.value.fps)
         source = session
         autoOutput = withInstrument
+        needsVehicleNavigation = withInstrument && state.value.model.supportsVehicleBle && vehicleBle.state.value.saved != null
+        vehicleNavigationReady = false
+        canReconnectVehicleWifi = canReconnect
+        pendingVehicleTarget = null
         session.attach(previewSurface)
         mutableState.update { it.copy(carLifeRunning = true, source = "等待 Car+ 的本机 CarLife 连接") }
         receiver.execute { session.link.connect(45_000) }
-        if (autoOutput) prepareInstrument(canReconnect)
+        if (needsVehicleNavigation) {
+            if (vehicleBle.startNavigation()) mutableState.update { it.copy(output = "正在通过蓝牙唤醒九号仪表…") }
+            else mutableState.update { it.copy(output = vehicleBle.state.value.status) }
+        } else if (autoOutput) prepareInstrument(canReconnect)
         main.postDelayed({
             if (source === session && !session.hasPicture) {
                 receiver.execute { session.link.requestKeyframe() }
@@ -149,8 +203,20 @@ class ProjectionService : Service() {
         }, 75_000)
     }
 
+    private fun vehicleNavigationChanged(ready: Boolean, message: String) {
+        if (!needsVehicleNavigation || !autoOutput || source == null) return
+        vehicleNavigationReady = ready
+        if (ready) {
+            prepareInstrument(canReconnectVehicleWifi)
+        } else {
+            stopOutput(message)
+            mutableState.update { it.copy(output = message) }
+        }
+    }
+
     private fun prepareInstrument(canReconnect: Boolean) {
-        if (route != null) {
+        val vehicleTarget = if (needsVehicleNavigation) pairedVehicleTarget() else null
+        if (route != null && (!needsVehicleNavigation || route?.target() == vehicleTarget)) {
             startOutput(false)
             return
         }
@@ -158,18 +224,21 @@ class ProjectionService : Service() {
         val key = model.name
         val name = settings.getString("target_name_" + key, null)
         val mac = settings.getString("target_mac_" + key, null)
-        val target = if (name != null && mac != null && model.matches(name)) {
+        val target = if (needsVehicleNavigation) vehicleTarget
+        else if (name != null && mac != null && model.matches(name)) {
             runCatching { Target(name, mac) }.getOrNull()
         } else null
         val message = when {
+            needsVehicleNavigation && route != null -> "当前 Wi-Fi 仪表未与此车辆关联，请断开后重新选择仪表"
             state.value.connecting -> "等待连接仪表"
+            target == null && needsVehicleNavigation -> "导航已开启，请扫描并选择这辆车的 Wi-Fi 仪表"
             target == null -> "请在当前输出中选择仪表"
             !canReconnect -> "请在当前输出中授权并连接仪表"
             else -> "正在重连上次的仪表"
         }
         mutableState.update { it.copy(output = message) }
         record("CarLife 自动输出 · " + message)
-        if (target != null && canReconnect && !state.value.connecting) p2p.connect(target, true)
+        if (route == null && target != null && canReconnect && !state.value.connecting) p2p.connect(target, true)
     }
 
     internal fun stopCarLife() {
@@ -180,6 +249,7 @@ class ProjectionService : Service() {
         if (source !== session) return
         source = null
         autoOutput = false
+        endVehicleNavigation()
         if (!state.value.testPattern) {
             stopOutput()
             mutableState.update { it.copy(output = "投屏已停止") }
@@ -192,6 +262,7 @@ class ProjectionService : Service() {
 
     internal fun startOutput(testPattern: Boolean) {
         val target = route ?: return
+        if (needsVehicleNavigation && (!vehicleNavigationReady || target.target() != pairedVehicleTarget())) return
         if ((!testPattern && source == null) || output != null) return
         keepRunning()
         lateinit var session: InstrumentOutput
@@ -203,7 +274,7 @@ class ProjectionService : Service() {
         } else model.profile
         var failed: String? = null
         session = InstrumentOutput(
-            this, target, profile, if (testPattern) null else preview,
+            this, target, profile, if (testPattern) null else preview, displayArea(model),
             onStatus = { status ->
                 main.post {
                     if (output === session) mutableState.update { it.copy(output = status) }
@@ -217,9 +288,15 @@ class ProjectionService : Service() {
                     }
                 }
             },
-            onFinished = {
+            onFinished = { reason ->
                 main.post {
-                    if (output === session) stopOutput(failed ?: "仪表投屏会话已结束")
+                    if (output === session) {
+                        stopOutput(reason ?: failed ?: "仪表投屏会话已结束")
+                        if (needsVehicleNavigation) {
+                            autoOutput = false
+                            endVehicleNavigation()
+                        }
+                    }
                 }
             },
         )
@@ -228,14 +305,26 @@ class ProjectionService : Service() {
         mutableState.update { it.copy(
             outputRunning = true,
             testPattern = testPattern,
-            output = if (testPattern) "正在发送动态测试图" else "等待 CarLife 画面",
+            output = when {
+                model == InstrumentModel.NINEBOT_JPEG -> "等待九号 4.3 寸仪表回应…"
+                testPattern -> "正在发送动态测试图"
+                else -> "等待 CarLife 画面"
+            },
         ) }
         sender.execute { session.run() }
     }
 
     internal fun pauseOutput() {
         autoOutput = false
+        endVehicleNavigation()
         stopOutput()
+    }
+
+    private fun endVehicleNavigation() {
+        if (needsVehicleNavigation) vehicleBle.stopNavigation()
+        needsVehicleNavigation = false
+        vehicleNavigationReady = false
+        pendingVehicleTarget = null
     }
 
     private fun stopOutput(message: String = "投屏已停止") {
@@ -306,6 +395,7 @@ class ProjectionService : Service() {
         val session = source
         source = null
         session?.close()
+        vehicleBle.close()
         p2p.close()
         receiver.shutdownNow()
         sender.shutdown()

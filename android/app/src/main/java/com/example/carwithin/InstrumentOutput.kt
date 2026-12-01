@@ -8,11 +8,13 @@ import android.graphics.Paint
 import android.graphics.RectF
 
 internal enum class InstrumentModel(val title: String, val profile: StreamProfile) {
+    NINEBOT_JPEG("九号 4.3 寸", StreamProfile.jpeg43()),
     NINEBOT_FIVE("九号 5 寸", StreamProfile.defaults()),
     NINEBOT_SEVEN("九号 7 寸（实验）", StreamProfile.sevenInch()),
     TAILING("台铃 4.3 寸", StreamProfile.tailing43()),
-    ZEEHO("极核 6.2 寸", StreamProfile.zeeho62()),
-    NINEBOT_JPEG("九号 4.3 寸（实验）", StreamProfile.jpeg43());
+    ZEEHO("极核 6.2 寸", StreamProfile.zeeho62());
+
+    val supportsVehicleBle get() = this == NINEBOT_JPEG || this == NINEBOT_FIVE || this == NINEBOT_SEVEN
 
     fun matches(name: String?) = when (this) {
         NINEBOT_SEVEN -> name?.matches(Regex("DIRECT-[A-Za-z0-9]{8}")) == true
@@ -48,7 +50,7 @@ internal class VideoPreview {
         serial++
     }
 
-    fun source(profile: StreamProfile): MirrorSession.FrameSource = object : MirrorSession.FrameSource {
+    fun source(profile: StreamProfile, displayArea: OutputDisplayArea): MirrorSession.FrameSource = object : MirrorSession.FrameSource {
         private var drawn = -1L
         private var fresh = false
         private var updates = 0L
@@ -57,10 +59,16 @@ internal class VideoPreview {
         override fun draw(canvas: Canvas, paint: Paint, frame: Int): Boolean = synchronized(this@VideoPreview) {
             val picture = bitmap ?: return@synchronized false
             if (drawn != serial) {
-                val bounds = profile.rect(picture.width, picture.height)
-                area.set(bounds[0], bounds[1], bounds[2], bounds[3])
+                val usableWidth = profile.width() - displayArea.left - displayArea.right
+                val usableHeight = profile.height() - displayArea.top - displayArea.bottom
+                val bounds = profile.rect(picture.width, picture.height, usableWidth, usableHeight)
+                area.set(displayArea.left + bounds[0], displayArea.top + bounds[1],
+                    displayArea.left + bounds[2], displayArea.top + bounds[3])
                 canvas.drawColor(Color.BLACK)
+                canvas.save()
+                canvas.clipRect(displayArea.left, displayArea.top, profile.width() - displayArea.right, profile.height() - displayArea.bottom)
                 canvas.drawBitmap(picture, null, area, this@VideoPreview.paint)
+                canvas.restore()
                 drawn = serial
                 fresh = true
                 updates++
@@ -82,11 +90,12 @@ internal class InstrumentOutput(
     route: P2pController.Route,
     profile: StreamProfile,
     preview: VideoPreview?,
+    displayArea: OutputDisplayArea,
     onStatus: (String) -> Unit,
     onLog: (String) -> Unit,
-    onFinished: () -> Unit,
+    onFinished: (String?) -> Unit,
 ) {
-    private val session = MirrorSession(context, route, null, false, profile, preview?.source(profile), object : MirrorSession.Listener {
+    private val session = MirrorSession(context, route, null, false, profile, preview?.source(profile, displayArea), object : MirrorSession.Listener {
         override fun log(message: String) {
             if (!message.startsWith("FPS：") && !message.startsWith("手机耗时") &&
                 !message.startsWith("新来源帧") && !message.startsWith("封包/发送") &&
@@ -94,7 +103,8 @@ internal class InstrumentOutput(
                 !message.startsWith("KCP待确认")) onLog(message)
         }
         override fun stats(message: String) = onStatus(message)
-        override fun finished() = onFinished()
+        override fun finished() = onFinished(null)
+        override fun finished(reason: String?) = onFinished(reason)
     })
 
     fun run() = session.run()
