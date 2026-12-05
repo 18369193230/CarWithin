@@ -1,0 +1,46 @@
+name: Build unsigned iOS IPA (patched)
+
+# 手动触发：在 GitHub 网页 Actions 页点 Run workflow。
+# 产物：CarWithin-1.0.10-patched-unsigned.ipa（未签名，用 BariStore/AltStore 自签安装）。
+# 配件认证身份（certificate.p7b / leaf.cer / private.x963）从官方 1.0.10
+# 公开发布的 IPA 里提取——这些文件本来就在公开 IPA 内，不属于秘密。
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch accessory identity from official 1.0.10 release IPA
+        run: |
+          curl -sL -o /tmp/official.ipa https://github.com/xmz28/CarWithin/releases/download/v1.0.10/CarWithin-1.0.10-unsigned.ipa
+          mkdir -p App/BundledIdentity /tmp/official
+          unzip -o -q /tmp/official.ipa -d /tmp/official
+          cp /tmp/official/Payload/TDSCarKit.app/certificate.p7b \
+             /tmp/official/Payload/TDSCarKit.app/leaf.cer \
+             /tmp/official/Payload/TDSCarKit.app/private.x963 \
+             App/BundledIdentity/
+
+      - name: Generate project and build unsigned
+        run: |
+          python3 Tools/generate_project.py
+          xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
+            -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO \
+            PRODUCT_BUNDLE_IDENTIFIER=com.hanlinzhou.SameDeviceCarPlayPoC \
+            -derivedDataPath build/source
+
+      - name: Package unsigned IPA
+        run: |
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "build/source/Build/Products/Release-iphoneos/TDSCarKit.app" Payload/
+          zip -qr CarWithin-1.0.10-patched-unsigned.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CarWithin-patched-unsigned
+          path: CarWithin-1.0.10-patched-unsigned.ipa
+          if-no-files-found: error

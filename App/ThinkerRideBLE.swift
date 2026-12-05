@@ -23,6 +23,7 @@ final class ThinkerRideBLE: NSObject, CBCentralManagerDelegate, CBPeripheralDele
     private var confirmed = false
     private var assembler = ThinkerRideProtocol.JSONStream()
     private var heartbeat: DispatchSourceTimer?
+    private var pairGraceTimer: DispatchSourceTimer?
     private var onDevice: ((Device) -> Void)?
     private var onReady: (() -> Void)?
     private var onFailure: ((String) -> Void)?
@@ -87,6 +88,21 @@ final class ThinkerRideBLE: NSObject, CBCentralManagerDelegate, CBPeripheralDele
         ["{\"msg_id\":27,\"func\":\"PAIR\",\"act\":\"get_pairinfo\"}", "{\"msg_id\":13}",
          "{\"msg_id\":25,\"msg_type\":18,\"msg_source\":2,\"language\":2}",
          "{\"msg_id\":11,\"time\":\"\(date.string(from: Date()))\",\"tag\":-1}"].forEach(enqueue)
+        // 已配对过的仪表重连时往往不再回 send_pairresult，旧逻辑会在这里
+        // 空等 35 秒后报“配对未确认”，逼用户去系统设置里忽略设备重配。
+        // 宽限 6 秒仍无确认就按已配对继续：先发投屏指令，等仪表回连 TCP；
+        // 仪表若随后补发确认，已有 confirmed 守卫不会重复触发。
+        pairGraceTimer?.cancel(); pairGraceTimer = nil
+        let grace = DispatchSource.makeTimerSource(queue: queue)
+        grace.schedule(deadline: .now() + 6)
+        grace.setEventHandler { [weak self] in
+            guard let self, !self.stopped, !self.confirmed else { return }
+            self.confirmed = true
+            self.mirror(true)
+            let ready = self.onReady
+            self.queue.asyncAfter(deadline: .now() + 0.4) { [weak self] in if self?.stopped == false { ready?() } }
+        }
+        pairGraceTimer = grace; grace.resume()
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now(), repeating: 5)
         timer.setEventHandler { [weak self] in self?.enqueue("{\"msg_id\":25,\"msg_type\":24,\"msg_source\":2,\"status\":1}") }
@@ -127,7 +143,7 @@ final class ThinkerRideBLE: NSObject, CBCentralManagerDelegate, CBPeripheralDele
         }
     }
     private func stopInternal() {
-        generation += 1; stopped = true; scanRequested = false; central.stopScan(); heartbeat?.cancel(); heartbeat = nil
+        generation += 1; stopped = true; scanRequested = false; central.stopScan(); heartbeat?.cancel(); heartbeat = nil; pairGraceTimer?.cancel(); pairGraceTimer = nil
         pending.removeAll(); pumping = false; sequence = 0; assembler = .init(); confirmed = false
         if let peripheral { peripheral.delegate = nil; central.cancelPeripheralConnection(peripheral) }
         peripheral = nil; writeCharacteristic = nil; onReady = nil; onDevice = nil; onFailure = nil
