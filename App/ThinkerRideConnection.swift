@@ -14,7 +14,7 @@ final class ThinkerRideConnection: @unchecked Sendable {
     private let ble = ThinkerRideBLE()
     private let profile: MotorcycleProfile
     private let log: (String) -> Void
-    init(profile: MotorcycleProfile, log: @escaping (String) -> Void) { self.profile = profile; self.log = log }
+    init(profile: MotorcycleProfile, log: @escaping (String) -> Void) { self.profile = profile; self.log = log; ble.onLog = log }
     private func track(_ sock: TailingSocket) throws -> TailingSocket {
         condition.lock(); defer { condition.unlock() }
         guard !closed else { sock.close(); throw TailingError.closed }
@@ -64,15 +64,22 @@ final class ThinkerRideConnection: @unchecked Sendable {
             if head == [0xee, 0xfd] {
                 let payload = try socket.readExactly(count)
                 guard try socket.readExactly(1)[0] == 255 else { throw TailingError.protocolFailure("ThinkerRide 控制尾标记异常") }
-                if let object = try JSONSerialization.jsonObject(with: payload) as? [String: Any],
+                let object = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any]
+                // 诊断版：记录仪表发来的每一帧控制消息，用于确认车把按键是否上报。
+                log("ThinkerRide 控制帧 func=\(object?["func"] ?? "?") act=\(object?["act"] ?? "-") len=\(count)")
+                if let object,
                    object["func"] as? String == "TUC", let active = object["tucs"] as? NSNumber, active.intValue != 1 {
                     throw TailingError.protocolFailure("仪表互联尚未激活，请先通过官方应用完成激活")
                 }
             } else if head == [2, 1], count == 0 {
                 try socket.write(ThinkerRideProtocol.keepalive)
             } else if head.first == 1 {
-                _ = try socket.readExactly(count)
-            } else { throw TailingError.protocolFailure("ThinkerRide 未知控制帧") }
+                let payload = try socket.readExactly(count)
+                log("ThinkerRide 控制帧 head=\(head) len=\(count) data=\(payload.prefix(32).map { String(format: "%02x", $0) }.joined())")
+            } else {
+                log("ThinkerRide 未知控制帧 head=\(head) len=\(count)")
+                throw TailingError.protocolFailure("ThinkerRide 未知控制帧")
+            }
             if first {
                 first = false; Thread.sleep(forTimeInterval: 0.1)
                 try socket.write(ThinkerRideProtocol.handshake)

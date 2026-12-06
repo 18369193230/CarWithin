@@ -27,6 +27,7 @@ final class ThinkerRideBLE: NSObject, CBCentralManagerDelegate, CBPeripheralDele
     private var onDevice: ((Device) -> Void)?
     private var onReady: (() -> Void)?
     private var onFailure: ((String) -> Void)?
+    var onLog: ((String) -> Void)?
     override init() { super.init(); central = CBCentralManager(delegate: self, queue: queue) }
     func scan(found: @escaping (Device) -> Void, failure: @escaping (String) -> Void) {
         queue.async { self.stopped = false; self.scanRequested = true; self.onDevice = found; self.onFailure = failure; self.beginScan() }
@@ -111,6 +112,7 @@ final class ThinkerRideBLE: NSObject, CBCentralManagerDelegate, CBPeripheralDele
     func peripheral(_ p: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard error == nil, let data = characteristic.value else { return }
         for message in assembler.append(data) {
+            onLog?("ThinkerRide 蓝牙消息 act=\(message["act"] ?? "-") func=\(message["func"] ?? "-") msg_id=\(message["msg_id"] ?? "-")")
             if message["act"] as? String == "send_pairresult", (message["result"] as? NSNumber)?.intValue == 1, !confirmed {
                 confirmed = true; mirror(true)
                 let ready = onReady; queue.asyncAfter(deadline: .now() + 0.4) { [weak self] in if self?.stopped == false { ready?() } }
