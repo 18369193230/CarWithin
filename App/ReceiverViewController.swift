@@ -516,7 +516,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var videoHeight: NSLayoutConstraint!
     private var fullscreenContainer: UIView?
     private var fullscreenConstraints: [NSLayoutConstraint] = []
-    private var sessionHasVehicleButton = false
     private weak var fullscreenExitButton: UIButton?
     private var fullscreenFadeTimer: Timer?
     override var prefersStatusBarHidden: Bool { fullscreenContainer != nil }
@@ -1778,7 +1777,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             videoSurface.trailingAnchor.constraint(equalTo: container.trailingAnchor), videoSurface.topAnchor.constraint(equalTo: container.topAnchor),
             videoSurface.bottomAnchor.constraint(equalTo: container.bottomAnchor)]
         NSLayoutConstraint.activate(fullscreenConstraints)
-        if !sessionHasVehicleButton { addFullscreenExitButton(to: container) }
+        // Always provide a local exit. The CarPlay vehicle button is not reachable
+        // on touchless motorcycle dashboards, so it cannot be the only way out.
+        addFullscreenExitButton(to: container)
         navigationController?.setNavigationBarHidden(true, animated: false)
         setNeedsStatusBarAppearanceUpdate(); setNeedsUpdateOfHomeIndicatorAutoHidden()
         if UIDevice.current.userInterfaceIdiom == .pad {
@@ -1794,10 +1795,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         let icon = UIImage(systemName: "arrow.down.right.and.arrow.up.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .medium))
         exit.setImage(icon, for: .normal)
         exit.tintColor = .white
-        exit.backgroundColor = .clear
+        exit.backgroundColor = UIColor.black.withAlphaComponent(0.45)
         exit.layer.cornerRadius = 22
         exit.layer.borderWidth = 1
-        exit.layer.borderColor = UIColor.white.withAlphaComponent(0.35).cgColor
+        exit.layer.borderColor = UIColor.white.withAlphaComponent(0.55).cgColor
         exit.layer.shadowColor = UIColor.black.cgColor
         exit.layer.shadowOpacity = 0.8
         exit.layer.shadowRadius = 2
@@ -1830,7 +1831,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         let timer = Timer(timeInterval: 5, repeats: false) { [weak self, weak exit] _ in
             self?.fullscreenFadeTimer = nil
             UIView.animate(withDuration: 0.3, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
-                exit?.alpha = 0.3
+                exit?.alpha = 0.55
             }
         }
         fullscreenFadeTimer = timer
@@ -2139,7 +2140,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                                       codec: config.videoCodec, iconWidthMM: config.widthPhysicalMM)
             updateVideoAspect()
             guard saveSettings(config) else { stopVehicleProjection(); return }
-            sessionHasVehicleButton = CarPlayInfo.vehicleButtonSize(in: config) != nil
             // Activate while foregrounded, before the virtual CarPlay route is selected.
             // Waiting until willResignActive can fail to acquire an audio session on CarAudio.
             if keepAliveSwitch.isOn { keepAlive.start() }
@@ -2197,7 +2197,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             return
         }
         guard saveSettings(config) else { return }
-        sessionHasVehicleButton = CarPlayInfo.vehicleButtonSize(in: config) != nil
         if keepAliveSwitch.isOn { keepAlive.start() }
         view.endEditing(true)
         running = true; modeControl.isEnabled = false; setEditing(false)
@@ -2389,7 +2388,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         updateAirPlayStatus(CWL("等待启动 CarPlay。"))
         updateCarLifeStatus(CWL("等待启动 CarPlay。"))
         running = false
-        sessionHasVehicleButton = false
         screenAdaptation?.cancel(); screenAdaptation = nil
         reportedScreen = nil; primaryViewer = nil; pendingRestartReason = nil
         instrumentRecoveryDeferred = false
