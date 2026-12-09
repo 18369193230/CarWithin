@@ -122,6 +122,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var lightLevel = 0
     private var restartingAutomatically = false
     private var pendingRestartReason: String?
+    /// ThinkerRide 投屏失败后静默停掉 CarPlay 并按退避间隔重试，直到恢复或用户手动停止。
+    private var projectionFailureRestartPending = false
+    private var projectionFailureRestartInProgress = false
+    private var projectionFailureRestartAttempts = 0
+    private var projectionFailureRestartWork: DispatchWorkItem?
+    private var isThinkerRideProjection: Bool {
+        outputMode.motorcycleProfile?.transport == .thinkerRide
+    }
+    private var canRecoverProjectionFailure: Bool {
+        modeControl.selectedSegmentIndex == 1 &&
+            isThinkerRideProjection && (running || projectionFailureRestartPending)
+    }
     private enum BrowserBackgroundRecovery { case ready, awaitingVideo, timedOut }
     private var instrumentSourceRecovery: NativeReceiver.ReconnectingInstrument?
     private var instrumentRecoveryDeferred = false
@@ -1133,6 +1145,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             guard let self, self.running, self.outputMode.motorcycleProfile != nil else { return }
             self.updateMotorcycleStatus(message)
         }
+        receiver.onMotorcycleProjectionActive = { [weak self] in self?.projectionDidBecomeActive() }
+        receiver.onMotorcycleFailure = { [weak self] message in
+            self?.scheduleProjectionFailureRestart(reason: message)
+        }
         receiver.onCfmotoState = { [weak self] message in
             guard let self, self.running, self.outputMode.cfmoto else { return }
             self.updateCfmotoStatus(message)
@@ -1206,7 +1222,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         pictureInPicture.onRestore = { [weak self] in
             self?.hideFullscreen()
         }
-        receiver.onFailure = { [weak self] in self?.stop() }
+        receiver.onFailure = { [weak self] in
+            guard let self else { return }
+            if self.canRecoverProjectionFailure {
+                self.scheduleProjectionFailureRestart(reason: "CarPlay 接收失败")
+            } else {
+                self.stop()
+            }
+        }
         bluetooth.onFailure = { [weak self] message in
             self?.stop()
             self?.statusLabel.text = message
@@ -1241,8 +1264,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         sameDevice.onLog = { [weak self] in self?.log($0) }
         sameDevice.onFinished = { [weak self] message in
-            self?.stop()
-            self?.statusLabel.text = message
+            guard let self else { return }
+            if self.canRecoverProjectionFailure {
+                self.scheduleProjectionFailureRestart(reason: message)
+            } else {
+                self.stop()
+                self.statusLabel.text = message
+            }
         }
         #if DEBUG
         // Clears screens recorded by automated tests with a simulated browser.
@@ -2051,6 +2079,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
     @objc private func toggleReceiver() {
         if running || waitingForNetwork { stop(); return }
+        if !restartingAutomatically { clearProjectionFailureRecovery() }
         let startupAt = ProcessInfo.processInfo.systemUptime
         if modeControl.selectedSegmentIndex == 1 {
             log("本机 CarPlay 启动计时：开始")
@@ -2311,19 +2340,33 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 guard !Task.isCancelled, let self else { return }
                 let address = self.localCarPlayAddress
-                if let address, address == candidate, UIApplication.shared.applicationState == .active {
+                if let address, address == candidate,
+                   UIApplication.shared.applicationState == .active || self.projectionFailureRestartPending {
                     self.waitingForNetwork = false
                     self.modeControl.isEnabled = true
                     self.setEditing(true)
-                    self.restartingAutomatically = self.networkRestartCount > 0
+                    self.restartingAutomatically = self.networkRestartCount > 0 || self.projectionFailureRestartPending
                     self.toggleReceiver()
                     self.restartingAutomatically = false
-                    if !self.running, !self.waitingForNetwork { self.endProjectionActivity() }
+                    if !self.running, !self.waitingForNetwork {
+                        if self.projectionFailureRestartPending {
+                            self.scheduleProjectionFailureRestart(reason: "自动重启未启动")
+                        } else {
+                            self.endProjectionActivity()
+                        }
+                    }
                     return
                 }
                 candidate = address
             }
             guard let self else { return }
+            if self.projectionFailureRestartPending {
+                self.log("投屏恢复期间未获得 Wi-Fi 地址，稍后静默重试")
+                self.stop(preservingBackgroundAudio: true, preservingProjectionActivity: true,
+                          preservingFailureRecovery: true)
+                self.scheduleProjectionFailureRestart(reason: "未获得 Wi-Fi 地址")
+                return
+            }
             self.stop()
             self.statusLabel.text = CWL("未获得 Wi-Fi 地址。请连接正确的 Wi-Fi 后重试。")
         }
@@ -2344,10 +2387,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 if address != candidate { candidate = address; stableSamples = 0 }
                 stableSamples += 1
                 guard let address, address != initialAddress || lostAddress, stableSamples >= 3,
-                      self.networkRestartCount < 2, UIApplication.shared.applicationState == .active else { continue }
+                      self.networkRestartCount < 2,
+                      UIApplication.shared.applicationState == .active || self.projectionFailureRestartPending else { continue }
                 self.networkRestartCount += 1
                 self.log(CWL("启动期间 Wi-Fi 已切换或恢复，使用当前地址重新连接 CarPlay"))
-                self.stop(keepVehicleNavigation: true)
+                self.stop(keepVehicleNavigation: true,
+                          preservingBackgroundAudio: self.projectionFailureRestartPending,
+                          preservingProjectionActivity: self.projectionFailureRestartPending,
+                          preservingFailureRecovery: self.projectionFailureRestartPending)
                 self.restartingAutomatically = true
                 self.toggleReceiver()
                 self.restartingAutomatically = false
@@ -2357,7 +2404,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     private func stop(keepVehicleNavigation: Bool = false, preservingBackgroundAudio: Bool = false,
-                      preservingProjectionActivity: Bool = false) {
+                      preservingProjectionActivity: Bool = false,
+                      preservingFailureRecovery: Bool = false) {
+        if !preservingFailureRecovery { clearProjectionFailureRecovery() }
         if !preservingProjectionActivity { endProjectionActivity() }
         handlebarBluetooth.stop()
         if !keepVehicleNavigation { stopVehicleProjection() }
@@ -2695,6 +2744,57 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         lightLevel += 1
         requestRestart(reason: lightLevel == 1 ? CWL("画面卡顿，改用 30 FPS") : CWL("画面卡顿，改用 720P"))
     }
+    private func clearProjectionFailureRecovery() {
+        projectionFailureRestartWork?.cancel()
+        projectionFailureRestartWork = nil
+        projectionFailureRestartPending = false
+        projectionFailureRestartInProgress = false
+        projectionFailureRestartAttempts = 0
+    }
+
+    private func projectionDidBecomeActive() {
+        guard running, modeControl.selectedSegmentIndex == 1, isThinkerRideProjection else { return }
+        let recovered = projectionFailureRestartPending
+        projectionFailureRestartPending = false
+        projectionFailureRestartInProgress = false
+        projectionFailureRestartAttempts = 0
+        projectionFailureRestartWork?.cancel()
+        projectionFailureRestartWork = nil
+        if recovered { log("投屏已自动恢复") }
+    }
+
+    /// 检测到 ThinkerRide 投屏失败时调用。全程不弹窗、不等用户确认；
+    /// 手动停止会取消待执行的重启，恢复成功后退避计数清零。
+    private func scheduleProjectionFailureRestart(reason: String) {
+        guard canRecoverProjectionFailure, projectionFailureRestartWork == nil,
+              !projectionFailureRestartInProgress else { return }
+        projectionFailureRestartPending = true
+        let delays: [TimeInterval] = [1, 3, 6, 12, 20, 30]
+        let delay = delays[min(projectionFailureRestartAttempts, delays.count - 1)]
+        projectionFailureRestartAttempts += 1
+        log("检测到投屏失败，\(Int(delay)) 秒后静默重启 CarPlay：\(reason)")
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.projectionFailureRestartWork = nil
+            guard self.canRecoverProjectionFailure else { return }
+            self.projectionFailureRestartInProgress = true
+            if self.running {
+                self.restartCarPlay(reason: "投屏失败后自动恢复：\(reason)",
+                                    preservingBackgroundAudio: true, failureRecovery: true)
+            } else {
+                self.restartingAutomatically = true
+                self.toggleReceiver()
+                self.restartingAutomatically = false
+                self.projectionFailureRestartInProgress = false
+                if !self.running, !self.waitingForNetwork {
+                    self.scheduleProjectionFailureRestart(reason: "自动重启未启动")
+                }
+            }
+        }
+        projectionFailureRestartWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     private func requestRestart(reason: String) {
         guard autoRestarts < 2 else { log(CWL("本次连接已自动重启 2 次，不再重启：{1}", [String(describing: reason)])); return }
         // Restarting off screen would drop the background keep-alive; wait until the app is back.
@@ -2703,7 +2803,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         restartCarPlay(reason: reason, forPerformance: true)
     }
-    private func restartCarPlay(reason: String, forPerformance: Bool = false, preservingBackgroundAudio: Bool = false, recoveringInstrument: NativeReceiver.ReconnectingInstrument? = nil) {
+    private func restartCarPlay(reason: String, forPerformance: Bool = false, preservingBackgroundAudio: Bool = false, recoveringInstrument: NativeReceiver.ReconnectingInstrument? = nil, failureRecovery: Bool = false) {
         guard running, modeControl.selectedSegmentIndex == 1 else { return }
         if forPerformance {
             guard autoRestarts < 2 else { return }
@@ -2715,15 +2815,16 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         let recoveringNinebot = recoveringInstrument == .ninebot
         updateProjectionActivity("reconnecting")
         stop(keepVehicleNavigation: recoveringNinebot, preservingBackgroundAudio: preservingBackgroundAudio,
-             preservingProjectionActivity: true)
+             preservingProjectionActivity: true, preservingFailureRecovery: failureRecovery)
         let restartID = UUID()
         localStartupID = restartID
         if preservingBackgroundAudio && recoveringInstrument == nil { log(CWL("浏览器已连回，保留后台保持并尝试恢复 CarPlay")) }
-        statusLabel.text = CWL("正在按新的画面设置重启 CarPlay…")
+        statusLabel.text = failureRecovery ? "正在自动恢复投屏…" : CWL("正在按新的画面设置重启 CarPlay…")
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             guard let self, !self.running, !self.waitingForNetwork, self.localStartupID == restartID else { return }
             if (preservingBackgroundAudio || recoveringInstrument != nil), self.outputMode != recoveryOutput {
                 if recoveringNinebot { self.stopVehicleProjection() }
+                if failureRecovery { self.clearProjectionFailureRecovery() }
                 self.keepAlive.stop()
                 self.endProjectionActivity()
                 return
@@ -2733,6 +2834,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             self.restartingAutomatically = true
             self.toggleReceiver()
             self.restartingAutomatically = false
+            if failureRecovery {
+                self.projectionFailureRestartInProgress = false
+                if !self.running, !self.waitingForNetwork {
+                    self.scheduleProjectionFailureRestart(reason: "自动重启未启动")
+                }
+                return
+            }
             if !self.running, !self.waitingForNetwork { self.endProjectionActivity() }
             guard preservingBackgroundAudio || recoveringInstrument != nil else { return }
             guard self.running, let attemptID = self.localStartupID, attemptID != restartID else {
@@ -3238,6 +3346,7 @@ extension ReceiverViewController {
 
     /// Shows settings and, when needed, takes the user to the relevant connection settings.
     func revealSettings(wifi: Bool = false, output: Bool = false, vehicle: Bool = false) {
+        if projectionFailureRestartPending && restartingAutomatically { return }
         view.endEditing(true)
         if let navigation = settingsNavigation {
             if wifi, activeWiFiForm == nil {

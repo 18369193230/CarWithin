@@ -18,11 +18,14 @@ final class MotorcycleOutput {
                koveContext: (() -> Kove450RRRecovery.Availability)? = nil,
                kovePolicy: Kove450RRRecovery.Policy = .init(),
                onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
-               requestKeyframe: @escaping () -> Void) {
+               requestKeyframe: @escaping () -> Void,
+               onProjectionActive: (() -> Void)? = nil,
+               onFailure: ((String) -> Void)? = nil) {
         stop(koveReason: "source/output replaced")
         let next = Session(queue: queue, localAddress: localAddress, targetAddress: targetAddress,
                            device: device, profile: profile, eryaVideoPort: eryaVideoPort, eryaControlPort: eryaControlPort,
-                           koveContext: koveContext, kovePolicy: kovePolicy, onState: onState, onLog: onLog, requestKeyframe: requestKeyframe)
+                           koveContext: koveContext, kovePolicy: kovePolicy, onState: onState, onLog: onLog, requestKeyframe: requestKeyframe,
+                           onProjectionActive: onProjectionActive, onFailure: onFailure)
         session = next
         next.start()
     }
@@ -45,6 +48,9 @@ final class MotorcycleOutput {
         let onState: (String) -> Void
         let onLog: (String) -> Void
         let requestKeyframe: () -> Void
+        let onProjectionActive: (() -> Void)?
+        let onFailure: ((String) -> Void)?
+        private var reportedProjectionActive = false
         private let lock = NSLock()
         private var cancelled = false
         private var acceptingFrames = true
@@ -87,7 +93,8 @@ final class MotorcycleOutput {
         init(queue: DispatchQueue, localAddress: String, targetAddress: String, device: UUID?,
              profile: MotorcycleProfile, eryaVideoPort: UInt16, eryaControlPort: UInt16,
              koveContext: (() -> Kove450RRRecovery.Availability)?, kovePolicy: Kove450RRRecovery.Policy, onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
-             requestKeyframe: @escaping () -> Void) {
+             requestKeyframe: @escaping () -> Void,
+             onProjectionActive: (() -> Void)? = nil, onFailure: ((String) -> Void)? = nil) {
             self.queue = queue
             self.eryaVideoPort = eryaVideoPort; self.eryaControlPort = eryaControlPort
             self.erya = profile.transport == .erya ? EryaConnection(ityH264: profile == .kove650, log: onLog) : nil
@@ -104,6 +111,8 @@ final class MotorcycleOutput {
             self.onState = onState
             self.onLog = onLog
             self.requestKeyframe = requestKeyframe
+            self.onProjectionActive = onProjectionActive
+            self.onFailure = onFailure
         }
 
         func start() {
@@ -183,7 +192,7 @@ final class MotorcycleOutput {
                             }
                             guard let recovered else { throw TailingError.timeout("等待 H.264 编码画面") }
                             if let erya { try erya.sendH264(recovered.data) }
-                            else { try thinker?.send(recovered.data) }
+                            else { try thinker?.send(recovered.data); markProjectionActive() }
                             try shouqu?.sendVideo(recovered.data)
                             first = false
                             report("正在投屏 · \(encodeWidth)×\(encodeHeight) · H.264")
@@ -197,7 +206,7 @@ final class MotorcycleOutput {
                             guard sent else { continue }
                         }
                         if let erya { try erya.sendH264(result.data) }
-                        else { try thinker?.send(result.data) }
+                        else { try thinker?.send(result.data); markProjectionActive() }
                         try shouqu?.sendVideo(result.data)
                         first = false
                         report("正在投屏 · \(encodeWidth)×\(encodeHeight) · H.264", revision: revision)
@@ -207,6 +216,13 @@ final class MotorcycleOutput {
                         onLog("\(profile.title)输出失败：\(error.localizedDescription)")
                         if error is Kove450RRRecovery.Exhausted { report(error.localizedDescription) }
                         else { report("\(profile.title)连接失败：\(error.localizedDescription)") }
+                        if thinker != nil {
+                            let message = error.localizedDescription
+                            DispatchQueue.main.async { [weak self] in
+                                guard let self, self.active else { return }
+                                self.onFailure?(message)
+                            }
+                        }
                     }
                 }
                 erya?.close(); kove450RR?.close(); yunmo?.close(); thinker?.close(); shouqu?.close()
@@ -215,6 +231,15 @@ final class MotorcycleOutput {
         }
 
         private var active: Bool { lock.withLock { !cancelled } }
+
+        private func markProjectionActive() {
+            guard thinker != nil, !reportedProjectionActive else { return }
+            reportedProjectionActive = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.active else { return }
+                self.onProjectionActive?()
+            }
+        }
 
         func cancel(koveReason: String) { lock.withLock { cancelled = true }; erya?.close(); kove450RR?.close(reason: koveReason); yunmo?.close(); thinker?.close(); shouqu?.close() }
 

@@ -79,6 +79,8 @@ final class NativeReceiver {
     private var instrumentVideoStale = false
     var onNinebotState: ((String) -> Void)?
     var onMotorcycleState: ((String) -> Void)?
+    var onMotorcycleProjectionActive: (() -> Void)?
+    var onMotorcycleFailure: ((String) -> Void)?
     private let motorcycle = MotorcycleOutput(name: "motorcycle")
     private let kove24 = KoveOutput()
     private let kove800XEY = Kove800XEYOutput()
@@ -280,7 +282,13 @@ final class NativeReceiver {
                     self.motorcycle.start(localAddress: configuration.address, targetAddress: target,
                         device: configuration.motorcycleBluetoothID, profile: profile,
                         eryaVideoPort: configuration.eryaVideoPort, eryaControlPort: configuration.eryaControlPort,
-                        onState: state, onLog: log, requestKeyframe: keyframe)
+                        onState: state, onLog: log, requestKeyframe: keyframe,
+                        onProjectionActive: profile.transport == .thinkerRide ? { [weak self] in
+                            self?.onMotorcycleProjectionActive?()
+                        } : nil,
+                        onFailure: profile.transport == .thinkerRide ? { [weak self] message in
+                            self?.onMotorcycleFailure?(message)
+                        } : nil)
                 }
             }
             if let profile = configuration.eylinkProfile {
