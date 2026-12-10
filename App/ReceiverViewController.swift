@@ -1995,7 +1995,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private func saveSettings(_ config: ReceiverConfiguration) -> Bool {
         let saveWiFi = needsNetworkDetails
         do { if saveWiFi { try WiFiCredentials.save(config.password, for: config.ssid) } }
-        catch { statusLabel.text = CWL("无法安全保存 Wi-Fi 密码，请重试。"); return false }
+        catch {
+            let nsError = error as NSError
+            // 自动恢复时手机通常已锁屏，Wi-Fi 密码的 Keychain 项是 WhenUnlocked，
+            // 重新保存会因 interaction-not-allowed 失败。密码已在本次配置里，
+            // 保存只是持久化，不能因此拦住 CarPlay 重启。
+            if restartingAutomatically || projectionFailureRestartPending {
+                log("自动恢复期间保存 Wi-Fi 密码失败（\(nsError.domain) \(nsError.code)），跳过保存并继续启动")
+            } else {
+                log("保存 Wi-Fi 密码失败（\(nsError.domain) \(nsError.code)），取消启动")
+                statusLabel.text = CWL("无法安全保存 Wi-Fi 密码，请重试。"); return false
+            }
+        }
         if saveWiFi {
             passwordStatus.text = WiFiCredentials.savedMessage(for: config.ssid)
             UserDefaults.standard.set(config.ssid, forKey: "wifiSSID")
